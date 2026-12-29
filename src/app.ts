@@ -1,6 +1,6 @@
 import { run, stateFiles } from './bridge'
 import { Controller, type Host } from './controller'
-import { findClaudePane, focus, isClaudePane, openBeside, rexPlace, type RexPlace, typeInto } from './rex'
+import { findAgentPane, focus, isAgentPane, openBeside, rexPlace, type RexPlace, typeInto } from './rex'
 import { Line, type Surface } from './surface'
 import { InputParser, Screen } from './terminal'
 import type { Mode } from './types'
@@ -20,25 +20,26 @@ function selfCommand(): string[] {
 }
 
 /**
- * Opens the reviewer: beside the pane it was run from when that pane is Claude's or when there is no
+ * Opens the reviewer: beside the pane it was run from when that pane is the agent's or when there is no
  * terminal to draw in (a Rex key binding), otherwise in this terminal.
  */
-export async function launch(args: { mode: Mode | undefined; isHere: boolean; claudePane: string | undefined }): Promise<void> {
+export async function launch(args: { mode: Mode | undefined; isHere: boolean; agentPane: string | undefined }): Promise<void> {
   const cwd = process.cwd()
   const root = await repoRoot(cwd)
   if (root === null) throw new Error('diff-review runs inside a git repository.')
 
   const place = rexPlace()
-  const isFromClaude = place !== null && !args.isHere && (await isClaudePane(place.session, place.block, root))
+  const isFromAgent = place !== null && !args.isHere && (await isAgentPane(place.session, place.block, root))
   const hasTerminal = process.stdout.isTTY === true
-  if (place !== null && (isFromClaude || !hasTerminal)) {
-    const paneArgs = isFromClaude ? ['--claude-pane', place.block] : []
+  if (place !== null && (isFromAgent || !hasTerminal)) {
+    const target = args.agentPane ?? (isFromAgent ? place.block : undefined)
+    const paneArgs = target === undefined ? [] : ['--agent-pane', target]
     const argv = [...selfCommand(), '--here', ...paneArgs, ...(args.mode === undefined ? [] : [args.mode])]
     if (!(await openBeside(place.session, place.block, argv, root))) process.exitCode = 1
     return
   }
 
-  await review(root, args.mode, place, args.claudePane)
+  await review(root, args.mode, place, args.agentPane)
 }
 
 async function review(root: string, mode: Mode | undefined, place: RexPlace | null, knownPane: string | undefined): Promise<void> {
@@ -50,9 +51,9 @@ async function review(root: string, mode: Mode | undefined, place: RexPlace | nu
   let toast: { text: string; until: number } | null = null
   let isQueued = false
 
-  // Looking for Claude's pane asks Rex about every pane, so it runs alongside the first load instead of before it.
-  let claudePane: Promise<string | null> =
-    knownPane !== undefined ? Promise.resolve(knownPane) : place === null ? Promise.resolve(null) : findClaudePane(place, root)
+  // Looking for the agent's pane asks Rex about every pane, so it runs alongside the first load instead of before it.
+  let agentPane: Promise<string | null> =
+    knownPane !== undefined ? Promise.resolve(knownPane) : place === null ? Promise.resolve(null) : findAgentPane(place, root)
 
   const quit = () => {
     screen.leave()
@@ -79,19 +80,19 @@ async function review(root: string, mode: Mode | undefined, place: RexPlace | nu
     appendToPrompt: async text => {
       if (place === null) return host.toast(`Not running in Rex; type ${text.trim()} in your prompt to send it.`)
 
-      const known = await claudePane
+      const known = await agentPane
       if (known !== null && (await typeInto(place.session, known, text, root)) === null) return
 
-      // Claude may have started, restarted, or moved since the last lookup, so look again before giving up.
-      claudePane = findClaudePane(place, root)
-      const pane = await claudePane
-      if (pane === null) return host.toast(`No Claude pane found in this session; type ${text.trim()} in your prompt to send it.`)
+      // The agent may have started, restarted, or moved since the last lookup, so look again before giving up.
+      agentPane = findAgentPane(place, root)
+      const pane = await agentPane
+      if (pane === null) return host.toast(`No agent pane found in this session; type ${text.trim()} in your prompt to send it.`)
 
       const error = await typeInto(place.session, pane, text, root)
-      if (error !== null) host.toast(`Could not type ${text.trim()} into Claude's pane (${error}); type it in your prompt to send it.`)
+      if (error !== null) host.toast(`Could not type ${text.trim()} into the agent's pane (${error}); type it in your prompt to send it.`)
     },
     leave: () => {
-      void claudePane.then(pane => {
+      void agentPane.then(pane => {
         if (place !== null && pane !== null) return focus(place.session, pane, root)
       })
     },

@@ -1,6 +1,6 @@
 # diff-review
 
-A terminal diff viewer for reviewing what Claude Code changes, built to run beside a Claude Code session in Rex. You read the diff, select lines, write comments on them, and each comment's token lands in Claude's prompt; when you send the prompt, a Claude Code hook expands those tokens into the comment text and the code it refers to.
+Review diffs beside Codex, Claude Code or Pi in Rex. Select lines and write a comment to put a short token in the agent's prompt. When you submit the prompt, the agent's integration expands each token into the comment and the selected code.
 
 ## What it shows
 
@@ -11,8 +11,10 @@ The viewer has five modes, switched with `m` or the number keys `1`–`5`:
 | Worktree | Uncommitted changes. |
 | Branch | Everything since a base you pick with `b`. |
 | Commit | One commit's changes. |
-| Turn | What one Claude turn changed, including files changed through Bash. |
-| Since review | What changed after you last sent comments, so you can check how Claude answered them. |
+| Turn | What one turn changed, including files changed through Bash. |
+| Since review | What changed after you last sent comments, so you can check how the agent answered them. |
+
+`a` lists what the diff adds to the code's structure, such as new files, types, functions, database columns, bool flags and dependencies, with a count of each at the top. Picking one jumps to its line and opens a comment there, so you can question whether it should exist before reading the rest. It matches declarations in added lines, and leaves out one the same file also removes, since that is an edit rather than an addition.
 
 Files can be shown in a tree by folder or grouped by change. Grouping (`o`) asks Haiku, through `claude -p`, to sort the changed files into the parts a reviewer would read together and order them the way the author would explain the change. Markdown files have a rendered preview (`v`) that draws Mermaid diagrams as text, and you can comment on the preview as well as the source.
 
@@ -20,8 +22,8 @@ Files can be shown in a tree by folder or grouped by change. Grouping (`o`) asks
 
 - [Bun](https://bun.sh) to run the built binary, and Node 22 or later with npm to build it.
 - Git.
-- Rex for opening beside Claude and typing comment tokens into its prompt. Without Rex the viewer still runs in the current terminal, and tells you which token to type yourself.
-- The `claude` CLI on your PATH, for grouping.
+- Rex for opening beside the agent and typing comment tokens into its prompt. Without Rex the viewer still runs in the current terminal, and tells you which token to type yourself.
+- The `claude` CLI on your PATH, only for grouping.
 
 ## Install
 
@@ -31,7 +33,51 @@ npm run build
 ln -s "$PWD/dist/diff-review.mjs" ~/.local/bin/diff-review
 ```
 
-Then add the hooks to `~/.claude/settings.json`. `prompt-submit` is the one Claude waits on, since it supplies the comment text; the other two only record turns and run in the background.
+### Codex CLI
+
+Merge these commands into `~/.codex/hooks.json`, keeping any existing hooks. Open `/hooks` in Codex and trust the new commands. See [Codex hooks](https://developers.openai.com/codex/hooks/) for details.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "diff-review hook prompt-submit", "timeout": 15 },
+          { "type": "command", "command": "diff-review hook turn-start", "timeout": 15 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "diff-review hook stop", "timeout": 15 }]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [{ "type": "command", "command": "diff-review hook stop", "timeout": 15 }]
+      }
+    ]
+  }
+}
+```
+
+`Interrupt` saves edits made before you stopped a turn.
+
+### Pi
+
+Install the extension alongside the binary, then run `/reload` in Pi.
+
+```sh
+mkdir -p ~/.pi/agent/extensions
+cp integrations/diff-review.ts ~/.pi/agent/extensions/
+```
+
+In interactive Pi sessions, the extension snapshots the worktree before a prompt runs and when the agent settles, including retries and queued follow-ups. It also expands comment tokens. Use `/diff-review turn` to open the latest turn and `b` to pick an earlier one.
+
+### Claude Code
+
+Add these hooks to `~/.claude/settings.json`. Claude waits for `prompt-submit` to supply the comment text. The other two hooks record turns in the background.
 
 ```json
 {
@@ -57,17 +103,17 @@ Without the hooks the viewer still works for Worktree, Branch and Commit, but co
 
 ## Usage
 
-From inside Claude Code, run `! diff-review` to open the viewer in a Rex pane to the right of Claude. From any other terminal, `diff-review` opens it in place. A mode can be given as an argument, such as `diff-review branch`.
+Run `diff-review` in a Rex pane in the same worktree as your agent. The viewer prefers an agent in the same tab. From inside Claude Code, `! diff-review` opens the viewer to the right. You can pass a mode, such as `diff-review branch`.
 
 ```
 diff-review [worktree|branch|commit|turn|review]
-diff-review --here [mode] [--claude-pane ID]
+diff-review --here [mode] [--agent-pane ID]
 diff-review hook prompt-submit|turn-start|stop
 ```
 
-`--here` forces the viewer into the current terminal, and `--claude-pane` names the Rex pane to send comment tokens to when it can't be found by looking for a `claude` process in the same repository.
+`--here` keeps the viewer in the current terminal. Use `--agent-pane ID` to target a specific Rex pane when several agents are open. `--claude-pane` still works as an alias.
 
-To comment, click a line, or drag or shift-click to select a range, then write the comment in the box that opens. Its token, such as `[#3 git.ts:L40-52]`, is typed into Claude's prompt; you can write around it and send several at once.
+To comment, click a line, or drag or shift-click to select a range, then write the comment in the box that opens. Its token, such as `[#3 git.ts:L40-52]`, appears in the agent's prompt. You can write around it and send several comments at once.
 
 ### Keys
 
@@ -78,6 +124,7 @@ To comment, click a line, or drag or shift-click to select a range, then write t
 | `n` `p` (or `]` `[`) | Next or previous change |
 | `J` `K` | Next or previous file |
 | `/` | Search files |
+| `a` | What the diff adds |
 | `x` | Mark the file viewed |
 | `e` | Expand all hidden context |
 | `m`, `1`–`5` | Change mode |
@@ -94,11 +141,11 @@ To comment, click a line, or drag or shift-click to select a range, then write t
 
 ## How it works
 
-The viewer and the hooks share state through JSON files in `.git/diff-review/` of each worktree: comments not yet sent, recorded turns, the turn in progress, files marked viewed, and the last review point. The `turn-start` hook snapshots the worktree when a prompt is sent and `stop` records the turn when Claude finishes, so Turn mode sees every file change regardless of which tool made it. When a prompt carries comment tokens, `prompt-submit` returns their text as additional context for Claude, removes them from the pending list, and snapshots the worktree as the start of Since review mode.
+The viewer and the hooks share state through JSON files in `.git/diff-review/` of each worktree: comments not yet sent, recorded turns, each session’s turn in progress, files marked viewed, and the last review point. The `turn-start` hook snapshots the worktree when a prompt is sent and `stop` records the turn when the agent finishes, so Turn mode sees every file change regardless of which tool made it. When a prompt carries comment tokens, `prompt-submit` returns their text as additional context for the agent, removes them from the pending list, and snapshots the worktree as the start of Since review mode.
 
 Display options and file groupings are cached under `$XDG_CACHE_HOME/diff-review` (or `~/.cache/diff-review`).
 
-The source is in `src/`: `main.ts` reads arguments, `app.ts` sets up the terminal and Rex, `controller.ts` holds the review state, `git.ts` builds listings and diffs, `hooks.ts` is the Claude Code side, and `viewer.ts` with `src/viewer/` draws everything. `vendor/grok-mermaid` is a modified copy of [grok-mermaid](https://github.com/xl0/grok-mermaid) used for the diagrams; its README lists the changes.
+The source is in `src/`: `main.ts` reads arguments, `app.ts` sets up the terminal and Rex, `controller.ts` holds the review state, `git.ts` builds listings and diffs, `hooks.ts` handles prompt and turn hooks, and `viewer.ts` with `src/viewer/` draws everything. `vendor/grok-mermaid` is a modified copy of [grok-mermaid](https://github.com/xl0/grok-mermaid) used for the diagrams; its README lists the changes.
 
 ## Development
 

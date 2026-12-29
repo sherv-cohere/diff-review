@@ -2,6 +2,8 @@ import { describe, expect, test } from 'vitest'
 
 import { combineFiles } from '../src/all-files'
 import { buildComment, changeRanges, parseListing, parseRows, stackParent } from '../src/git'
+import { rexPlace } from '../src/rex'
+import { findShape, summarizeShape } from '../src/shape'
 import { type CachedGrouping, closestGrouping, fitGroups, groupingPrompt, parseGroups, remember, splitDiff } from '../src/grouping'
 import type { FileEntry, Listing, Row } from '../src/types'
 import { type MdLine, renderMarkdown, spanWidth } from '../src/viewer/markdown'
@@ -413,5 +415,57 @@ describe('grouping', () => {
     expect(prompt.length).toBeLessThan(155_000)
     expect(prompt).toContain('### 2 small.ts\n@@ -1 +1 @@\n-one\n+two')
     expect(prompt).toContain('… (cut)')
+  })
+})
+
+describe('shape', () => {
+  const entry = (path: string, status: FileEntry['status'] = 'M'): FileEntry => ({ path, status, version: '', added: 0, removed: 0, isBinary: false })
+  const added = (line: number, text: string): Row => ({ kind: 'added', old: 0, new: line, text })
+  const removed = (line: number, text: string): Row => ({ kind: 'removed', old: line, new: 0, text })
+
+  test('new Go types, methods and bool fields are listed; an edited function and tests are not', () => {
+    const rows = [
+      added(3, 'type Follower struct {'),
+      added(4, '\tisSubagent bool'),
+      added(9, 'func (f *Follower) Follow(ctx context.Context) error {'),
+      removed(20, 'func settle(run Run) {'),
+      added(20, 'func settle(run Run, outcome Outcome) {'),
+      added(40, 'func TestFollow(t *testing.T) {'),
+    ]
+    const shape = findShape([entry('ax/follow.go')], () => rows)
+
+    expect(shape.map(item => [item.kind, item.name, item.line])).toEqual([
+      ['type', 'Follower', 3],
+      ['function', 'Follower.Follow', 9],
+      ['flag', 'isSubagent', 4],
+    ])
+  })
+
+  test('an up migration lists its table and columns, and its down migration adds nothing', () => {
+    const up = [added(1, 'CREATE TABLE subagents ('), added(2, '  id uuid PRIMARY KEY,'), added(3, '  tenant_id varchar NOT NULL,'), added(4, '  PRIMARY KEY (id)')]
+    const files = [entry('migrations/00009_subagents.up.sql', 'A'), entry('migrations/00009_subagents.down.sql', 'A')]
+    const shape = findShape(files, path => (path.endsWith('.up.sql') ? up : [added(1, 'DROP TABLE subagents;')]))
+
+    expect(shape.filter(item => item.kind !== 'file').map(item => [item.kind, item.name])).toEqual([
+      ['table', 'subagents'],
+      ['column', 'id'],
+      ['column', 'tenant_id'],
+    ])
+    expect(summarizeShape(shape)).toBe('2 files, 1 table, 2 columns')
+  })
+
+  test('a direct module in go.mod is a new dependency and an indirect one is not', () => {
+    const rows = [added(5, '\tgithub.com/oklog/ulid/v2 v2.1.0'), added(6, '\tgolang.org/x/sync v0.8.0 // indirect')]
+
+    expect(findShape([entry('ax/go.mod')], () => rows)).toEqual([{ kind: 'dependency', name: 'github.com/oklog/ulid/v2', path: 'ax/go.mod', line: 5 }])
+  })
+})
+
+describe('rex', () => {
+  test('uses REX_BLOCK as the session target when REX_SESSION is absent', () => {
+    expect(rexPlace({ REX_BLOCK: 'block:abc' })).toEqual({ session: 'block:abc', block: 'block:abc' })
+    expect(rexPlace({ REX_SESSION: 'session:123', REX_BLOCK: 'block:abc' })).toEqual({ session: 'session:123', block: 'block:abc' })
+    expect(rexPlace({ REX_SESSION: 'session:123' })).toBeNull()
+    expect(rexPlace({})).toBeNull()
   })
 })

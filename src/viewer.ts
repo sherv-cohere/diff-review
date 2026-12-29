@@ -1,5 +1,6 @@
+import { SHAPE_KINDS, summarizeShape } from './shape'
 import { type KeyEvent, Line, type PointerEvent, type Style, type Surface, type WheelAxis } from './surface'
-import type { Actions, Change, FileEntry, FileGroup, FileStatus, Layout, Mode, PickKind, Row, RowKind, Segment, Side, Toggle, ViewerComment, ViewerFile, ViewerProps } from './types'
+import type { Actions, Change, FileEntry, FileGroup, FileStatus, Layout, Mode, PickKind, Row, RowKind, Segment, ShapeItem, Side, Toggle, ViewerComment, ViewerFile, ViewerProps } from './types'
 import { languageFor, type ThemedToken, tokenize } from './viewer/highlight'
 import { type MdLine, renderMarkdown, type Span, spanWidth } from './viewer/markdown'
 import { buildItems, type Item, itemRow, type Note, withFiles, withGroups, wrapText } from './viewer/model'
@@ -12,7 +13,7 @@ const MODES: [Mode, string, string][] = [
   ['worktree', 'Worktree', 'uncommitted changes'],
   ['branch', 'Branch', 'everything since the base'],
   ['commit', 'Commit', "one commit's changes"],
-  ['turn', 'Turn', 'what one Claude turn changed'],
+  ['turn', 'Turn', 'what one turn changed'],
   ['review', 'Since review', 'what changed after you last sent comments'],
 ]
 
@@ -21,6 +22,7 @@ const PICKERS: Record<PickerKind, { title: string; placeholder: string; fallback
   mode: { title: 'Compare', placeholder: 'Filter…', fallback: '' },
   view: { title: 'View', placeholder: '', fallback: '' },
   files: { title: 'Files', placeholder: 'Filter files…', fallback: '' },
+  shape: { title: 'New', placeholder: 'Filter…', fallback: '' },
   branch: { title: 'Compare against', placeholder: 'Filter branches, or type any ref…', fallback: 'Stack parent or default branch', typed: 'Compare against' },
   commit: { title: 'Commit', placeholder: 'Filter commits, or type a hash…', fallback: 'Latest commit (HEAD)', typed: 'Show commit' },
   turn: { title: 'Turn', placeholder: 'Filter turns…', fallback: 'Last turn' },
@@ -32,7 +34,7 @@ function pickKind(mode: Mode): PickKind | undefined {
 
 /** Whether a picker lists git's entries, which load only while it is open. */
 function isTargetPicker(kind: PickerKind): kind is PickKind {
-  return kind !== 'mode' && kind !== 'view' && kind !== 'files'
+  return kind === 'branch' || kind === 'commit' || kind === 'turn'
 }
 
 const MAX_TARGET = 36
@@ -61,7 +63,7 @@ type MdPoint = { line: number; col: number }
 type MdSelection = { anchor: MdPoint; head: MdPoint; isDragging: boolean }
 type PreviewItem = { k: 'md'; line: number } | { k: 'note'; id: number; part: number }
 type Focus = 'diff' | 'composer' | 'search' | 'picker'
-type PickerKind = 'mode' | 'view' | 'files' | PickKind
+type PickerKind = 'mode' | 'view' | 'files' | 'shape' | PickKind
 type Picker = { kind: PickerKind; filter: string; index: number; scroll: number }
 
 type Action =
@@ -697,6 +699,7 @@ function viewItems(s: State): ViewItem[] {
     { key: 'w', label: 'Wrap long lines', button: 'Wrap', isOn: options.wrap, option: 'wrap', act: toggle('wrap') },
   ]
   if (file !== null && languageFor(file.path) === 'markdown') items.push({ key: 'v', label: 'Markdown preview', button: 'Preview', isOn: isPreviewing(s), act: { a: 'preview' } })
+  items.push({ key: 'a', label: 'What it adds', button: 'New', act: { a: 'picker', kind: 'shape' } })
   items.push({ key: 'r', label: 'Refresh', button: '↻', act: { a: 'run', run: actions => actions.refresh() } })
 
   // A toggle of an option compact fixes would change nothing on screen, and only rewrite the saved option.
@@ -925,6 +928,16 @@ function pickerOptions(s: State, picker: Picker): PickerOption[] {
   if (picker.kind === 'files') {
     return orderedFiles(s).filter(({ path }) => isMatch(path)).map(({ path }) => ({ id: path, label: clipPath(path, s.geometry.diffWidth - 4) }))
   }
+  if (picker.kind === 'shape') {
+    const kindWidth = Math.max(...Object.values(SHAPE_KINDS).map(({ label }) => label.length)) + 2
+    const room = s.geometry.diffWidth - 4
+    return (s.props.shape ?? []).flatMap((item, i) => {
+      const name = item.kind === 'file' ? clipPath(item.name, room - kindWidth) : item.name
+      const label = `${SHAPE_KINDS[item.kind].label.padEnd(kindWidth)}${name}`
+      const detail = item.kind === 'file' ? '' : clipPath(`${item.path}:${item.line}`, Math.max(10, room - label.length - 2))
+      return isMatch(`${label} ${detail}`) ? [{ id: String(i), label, detail }] : []
+    })
+  }
 
   const { choices } = s.props
   if (choices?.kind !== picker.kind) return []
@@ -951,6 +964,7 @@ function drawPicker(s: State, picker: Picker, width: number, rows: number): Line
   const header = new Line(width)
 
   header.add(` ${title} `, { fg: C.fg, bg: C.bar, bold: true })
+  if (picker.kind === 'shape' && s.props.shape?.length) header.add(`${summarizeShape(s.props.shape)}  `, { fg: C.dim, bg: C.bar })
   if (picker.kind === 'view') header.add(' Enter or a key toggles, Esc closes', { fg: C.faint, bg: C.bar })
   else addFilterBox(header, picker.filter, placeholder, s.focus === 'picker')
   addButtons(s, header, top, [[' Cancel ', false, { a: 'picker', kind: picker.kind }]], C.bar)
@@ -964,7 +978,7 @@ function drawPicker(s: State, picker: Picker, width: number, rows: number): Line
 
   if (options.length === 0) {
     const line = new Line(width)
-    line.add(isTargetPicker(picker.kind) && s.props.choices?.kind !== picker.kind ? '   Loading…' : '   Nothing matches.', { fg: C.dim })
+    line.add(`   ${emptyPickerText(s, picker)}`, { fg: C.dim })
     return [header, line]
   }
 
@@ -987,6 +1001,12 @@ function drawPicker(s: State, picker: Picker, width: number, rows: number): Line
   }
 
   return lines
+}
+
+function emptyPickerText(s: State, picker: Picker): string {
+  if (isTargetPicker(picker.kind) && s.props.choices?.kind !== picker.kind) return 'Loading…'
+  if (picker.kind !== 'shape' || picker.filter !== '') return 'Nothing matches.'
+  return s.props.shape === null ? 'Shown once every file is loaded in one view.' : 'Nothing new.'
 }
 
 /** Opens a picker on its current entry; a target's list loads from git only while its picker is open. */
@@ -1019,7 +1039,10 @@ function choose(s: State, picker: Picker, id: string): void {
   }
 
   closePicker(s)
-  if (picker.kind === 'files') perform(s, { a: 'file', path: id }, false)
+  if (picker.kind === 'shape') {
+    const item = s.props.shape?.[Number(id)]
+    if (item !== undefined) commentOnShape(s, item)
+  } else if (picker.kind === 'files') perform(s, { a: 'file', path: id }, false)
   else if (picker.kind === 'mode') chooseMode(s, id as Mode)
   else s.actions.pick(picker.kind, id)
 }
@@ -1280,7 +1303,7 @@ function drawComment(s: State, line: Line, id: number, part: number, y: number):
       return
     }
     if (comment.sent !== undefined) {
-      inner.add('sent to Claude', { fg: C.faint })
+      inner.add('sent to agent', { fg: C.faint })
       const outcome = comment.sent === 'changed' ? ' lines changed since ' : ' not changed yet '
       inner.fill({}, inner.width - outcome.length)
       inner.add(outcome, { fg: comment.sent === 'changed' ? C.green : C.yellow, bg: C.button })
@@ -1818,6 +1841,30 @@ function submitComposer(s: State): void {
   s.focus = 'diff'
 }
 
+/**
+ * Scrolls to a structural addition and opens a comment on its line, since the point of picking one is to ask
+ * about it. Where its line isn't on screen, such as in a folded file or another file shown alone, its file opens.
+ */
+function commentOnShape(s: State, item: ShapeItem): void {
+  const at = shapeRow(s, item)
+  if (at < 0) return perform(s, { a: 'file', path: item.path }, false)
+
+  const index = itemsFor(s).list.findIndex(one => itemRow(one) === at || (one.k === 'pair' && one.right === at))
+  if (index >= 0) s.scroll = Math.max(0, index - 3)
+  openComposer(s, { side: 'new', anchor: at, start: at, end: at, isDragging: false })
+}
+
+/** The row of the view holding a structural addition's line, or -1 when the view doesn't show it. */
+function shapeRow(s: State, item: ShapeItem): number {
+  const file = s.props.file
+  const segment = file?.segments?.find(one => one.path === item.path)
+  if (file === null || (segment === undefined && file.path !== item.path)) return -1
+
+  const [start, end] = segment === undefined ? [0, file.rows.length] : [segment.start, segment.end]
+  const row = file.rows.slice(start, end).findIndex(one => one.kind !== 'removed' && one.new === item.line)
+  return row < 0 ? -1 : start + row
+}
+
 /** Scrolls the all-files view to a file's header. */
 function scrollToFile(s: State, seg: number): void {
   const start = s.items?.fileStarts[seg]
@@ -2040,7 +2087,7 @@ function onKey(s: State, event: KeyEvent): void {
   redraw(s)
 }
 
-/** Backs out one level: the comment being written, an open picker, the search, a selection, an opened file, then back to Claude. */
+/** Backs out one level: the comment being written, an open picker, the search, a selection, an opened file, then back to the agent. */
 function escape(s: State): void {
   if (s.composer !== null) perform(s, { a: 'composer-cancel' }, false)
   else if (s.picker !== null) closePicker(s)

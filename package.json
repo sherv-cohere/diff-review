@@ -2,7 +2,7 @@
   "name": "diff-review",
   "version": "0.1.0",
   "private": true,
-  "description": "Terminal diff reviewer for Claude Code sessions running in Rex",
+  "description": "Terminal diff reviewer for Claude Code, Codex and Pi sessions running in Rex",
   "type": "module",
   "bin": {
     "diff-review": "./dist/diff-review.mjs"

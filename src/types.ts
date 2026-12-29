@@ -63,6 +63,15 @@ export type Grouping =
   | { key: string; status: 'failed'; error: string }
 
 /**
+ * What a diff adds to the code's structure, as opposed to what it changes inside existing code: the
+ * additions a reviewer weighs before reading line by line, asking whether each is needed at all.
+ */
+export type ShapeKind = 'file' | 'table' | 'column' | 'rpc' | 'message' | 'field' | 'type' | 'function' | 'flag' | 'dependency'
+
+/** One structural addition, at its line on the new side. */
+export type ShapeItem = { kind: ShapeKind; name: string; path: string; line: number }
+
+/**
  * Whether every file shows in one scroll, one file shows because the person opened it from there, or
  * one file shows at a time because the changes are too large to show together.
  */
@@ -87,10 +96,10 @@ export type ViewerFile = {
   segments?: Segment[]
 }
 
-/** Whether the lines a comment sent to Claude was on have changed since it was sent. */
+/** Whether the lines a comment sent to the agent was on have changed since it was sent. */
 export type SentOutcome = 'changed' | 'unchanged'
 
-/** `sent` is present on a comment already sent to Claude, which the viewer shows but doesn't let you change. */
+/** `sent` is present on a comment already sent to the agent, which the viewer shows but doesn't let you change. */
 export type ViewerComment = Pick<ReviewComment, 'id' | 'side' | 'startRow' | 'endRow' | 'token' | 'text'> & { sent?: SentOutcome }
 
 export type ViewerProps = {
@@ -112,6 +121,8 @@ export type ViewerProps = {
   view: FileView
   /** The listed files marked viewed, which the all-files view folds to their headers. */
   viewed: ReadonlySet<string>
+  /** What the listing adds to the code's structure; null until every file's changes are loaded. */
+  shape: ShapeItem[] | null
 }
 
 export type Toggle = 'layout' | 'showTree' | 'preview' | 'wrap' | 'lineNumbers' | 'grouped'
@@ -124,7 +135,7 @@ export type Actions = {
   setMode(mode: Mode): void
   selectFile(path: string): void
   addComment(comment: NewComment): void
-  /** Rewrites a comment's text; its token stays the same, so a copy already in Claude's prompt still finds it. */
+  /** Rewrites a comment's text; its token stays the same, so a copy already in the prompt still finds it. */
   editComment(id: number, text: string): void
   deleteComment(id: number): void
   toggleViewed(path: string): void
@@ -138,7 +149,7 @@ export type Actions = {
   showAll(): void
   refresh(): void
   regroup(): void
-  /** Hands the keyboard back to the Claude pane. */
+  /** Hands the keyboard back to the agent pane. */
   leave(): void
   quit(): void
 }

@@ -5,14 +5,18 @@ import { run } from './bridge'
 /** The Rex session and pane this process runs in, from the variables Rex sets in every terminal. */
 export type RexPlace = { session: string; block: string }
 
-export function rexPlace(): RexPlace | null {
-  const session = process.env.REX_SESSION
-  const block = process.env.REX_BLOCK
-  return session === undefined || block === undefined ? null : { session, block }
+export function rexPlace(env: NodeJS.ProcessEnv = process.env): RexPlace | null {
+  const block = env.REX_BLOCK
+  if (block === undefined || block === '') return null
+  // A full block ID also names the session that holds it.
+  const session = env.REX_SESSION || block
+  return { session, block }
 }
 
 type Process = { foreground?: { invoked_path?: string; argv0?: string; cwd?: string } }
 type BlockList = { blocks: { block_id: string; window_id?: string; placement?: string }[] }
+
+const AGENTS = ['claude', 'codex', 'pi']
 
 async function rex(args: string[], cwd: string) {
   return run(['rex', ...args], { cwd, timeoutMs: 10_000 })
@@ -29,15 +33,17 @@ function isInside(dir: string, root: string): boolean {
   return !path.startsWith('..')
 }
 
-/** Whether Claude Code is the program in front in that pane, working inside `root`. */
-export async function isClaudePane(session: string, block: string, root: string): Promise<boolean> {
+/** Whether Claude Code, Codex or Pi is the program in front in that pane, working inside `root`. */
+export async function isAgentPane(session: string, block: string, root: string): Promise<boolean> {
   const program = await foreground(session, block, root)
-  const name = basename(program?.invoked_path ?? program?.argv0 ?? '')
-  return name === 'claude' && program?.cwd !== undefined && isInside(program.cwd, root)
+  // Only `argv0` names Pi, which runs under node, and a `claude` that Rex started itself.
+  const names = [basename(program?.invoked_path ?? ''), basename(program?.argv0 ?? '')]
+  const isAgent = names.some(name => AGENTS.includes(name))
+  return isAgent && program?.cwd !== undefined && isInside(program.cwd, root)
 }
 
-/** The pane running Claude Code in this repository, preferring one in the same tab as `near`. */
-export async function findClaudePane(place: RexPlace, root: string): Promise<string | null> {
+/** Prefer an agent in the same tab as the viewer. */
+export async function findAgentPane(place: RexPlace, root: string): Promise<string | null> {
   const ran = await rex(['block', 'ls', '-s', place.session, '--json'], root)
   if (ran.exitCode !== 0) return null
 
@@ -47,8 +53,8 @@ export async function findClaudePane(place: RexPlace, root: string): Promise<str
     .filter(one => one.block_id !== place.block && one.placement === 'placed')
     .sort((a, b) => Number(b.window_id === window) - Number(a.window_id === window))
 
-  const isClaude = await Promise.all(candidates.map(candidate => isClaudePane(place.session, candidate.block_id, root)))
-  return candidates.find((_, i) => isClaude[i])?.block_id ?? null
+  const isAgent = await Promise.all(candidates.map(candidate => isAgentPane(place.session, candidate.block_id, root)))
+  return candidates.find((_, i) => isAgent[i])?.block_id ?? null
 }
 
 /** Types `text` into the pane, returning what Rex printed when it could not. */

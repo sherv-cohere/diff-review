@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { text } from 'node:stream/consumers'
 
 import { INTERNAL_ENV, type PendingTurn, readJson, removeFile, type ReviewPoint, type SharedComments, stateFiles, type TurnSnapshot, writeJson } from './bridge'
@@ -8,11 +9,11 @@ const TURNS_KEPT = 30
 /** What every comment token starts with, so a prompt without one is answered without reading any state. */
 const TOKEN_START = '[#'
 
-export type HookInput = { cwd: string; prompt?: string; session_id?: string }
+export type HookInput = { cwd: string; prompt?: string; session_id?: string; turn_id?: string }
 
 /**
- * Claude Code's UserPromptSubmit hook, the one Claude waits for: returns the context that tells
- * Claude what each comment token in the prompt says, or null when the prompt carries none.
+ * Claude Code and Codex both accept additional context from UserPromptSubmit.
+ * Only expand tokens for comments still pending in this worktree.
  */
 export async function promptSubmit(input: HookInput): Promise<string | null> {
   const prompt = input.prompt ?? ''
@@ -28,37 +29,42 @@ export async function promptSubmit(input: HookInput): Promise<string | null> {
   const left = shared.comments.filter(comment => !sent.includes(comment))
   await writeJson(files.comments, { ...shared, comments: left } satisfies SharedComments)
 
-  // What the code looked like as Claude got the comments, so "Since review" can show what changed in answer.
+  // Use the worktree at submission as the baseline for "Since review".
   const from = await new Git(input.cwd).snapshot()
   if (from !== null) await writeJson(files.review, { from, comments: sent } satisfies ReviewPoint)
 
   return describeComments(sent, shared.label)
 }
 
-/**
- * A background UserPromptSubmit hook: snapshots the worktree as a turn starts, so "Turn" mode also
- * catches files changed through Bash. Claude takes far longer to make its first edit than this takes.
- */
+// Sessions share the worktree history, but each owns its unfinished turn.
+function pendingPath(path: string, sessionId?: string): string {
+  if (!sessionId) return path
+  return path + '.' + createHash('sha256').update(sessionId).digest('hex')
+}
+
 export async function turnStart(input: HookInput): Promise<void> {
   const files = await stateFiles(input.cwd)
   if (files === null) return
 
-  // A prompt sent while a turn runs continues that turn.
-  if ((await readJson<PendingTurn | null>(files.pending, null)) !== null) return
+  // Steering continues the same turn. A new ID supersedes an interrupted turn.
+  const path = pendingPath(files.pending, input.session_id)
+  const pending = await readJson<PendingTurn | null>(path, null)
+  if (pending !== null && pending.turnId === input.turn_id) return
 
   const from = await new Git(input.cwd).snapshot()
   const label = (input.prompt ?? '').trim().split('\n')[0]?.slice(0, 60) || 'continued turn'
-  if (from !== null) await writeJson(files.pending, { from, label } satisfies PendingTurn)
+  if (from !== null) await writeJson(path, { from, label, turnId: input.turn_id } satisfies PendingTurn)
 }
 
-/** A background Stop hook: records the finished turn when it changed any file. */
+/** Records the finished turn when it changed any file. */
 export async function stop(input: HookInput): Promise<void> {
   const files = await stateFiles(input.cwd)
   if (files === null) return
 
-  const pending = await readJson<PendingTurn | null>(files.pending, null)
-  await removeFile(files.pending)
-  if (pending === null) return
+  const path = pendingPath(files.pending, input.session_id)
+  const pending = await readJson<PendingTurn | null>(path, null)
+  if (pending === null || pending.turnId !== input.turn_id) return
+  await removeFile(path)
 
   const to = await new Git(input.cwd).snapshot()
   if (to === null || to === pending.from) return

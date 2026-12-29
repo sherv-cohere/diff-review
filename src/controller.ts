@@ -6,7 +6,8 @@ import { type AllFiles, combineFiles } from './all-files'
 import { INTERNAL_ENV, readJson, type ReviewPoint, run, type SharedComments, type StateFiles, writeJson } from './bridge'
 import { buildComment, changeRanges, Git, parseRows, type Range, splitByFile } from './git'
 import { type CachedGrouping, closestGrouping, fitGroups, GROUPING_SYSTEM, groupingPrompt, parseGroups, remember } from './grouping'
-import type { Actions, Choice, FileEntry, FileGroup, FileView, Grouping, Listing, Mode, NewComment, Options, PickKind, ReviewComment, Row, SentOutcome, Toggle, TurnSnapshot, ViewerComment, ViewerFile, ViewerProps } from './types'
+import { findShape } from './shape'
+import type { Actions, Choice, FileEntry, FileGroup, FileView, Grouping, Listing, Mode, NewComment, Options, PickKind, ReviewComment, Row, SentOutcome, ShapeItem, Toggle, TurnSnapshot, ViewerComment, ViewerFile, ViewerProps } from './types'
 import { CONTEXT } from './viewer/model'
 import { buildGroupedTree, buildTree } from './viewer/tree'
 
@@ -31,7 +32,7 @@ export type Host = {
   /** The props changed; draw again. */
   changed(): void
   toast(text: string): void
-  /** Types text at the end of Claude's prompt. */
+  /** Types text at the end of the prompt. */
   appendToPrompt(text: string): Promise<void>
   leave(): void
   quit(): void
@@ -92,6 +93,7 @@ export class Controller {
   /** The all-files view last drawn, which maps a comment's rows back to its file. */
   private lastAll: AllFiles | null = null
   private combined: { sig: string; all: AllFiles } | null = null
+  private shape: { key: string; items: ShapeItem[] } | null = null
   private cachedProps: ViewerProps | null = null
 
   private handling: Promise<unknown> = Promise.resolve()
@@ -223,7 +225,7 @@ export class Controller {
   /** `worktree` is a tree of the worktree already written, saving another snapshot. */
   private async fetchRange(mode: Mode, worktree: string | null): Promise<(Range & { label: string }) | string> {
     if (mode === 'review') {
-      if (this.review === null) return 'No comments sent yet. "Since review" shows what changed after you last sent comments to Claude.'
+      if (this.review === null) return 'No comments sent yet. "Since review" shows what changed after you last sent comments.'
 
       const range = await this.git.worktreeRange(worktree)
       if (typeof range === 'string') return range
@@ -232,7 +234,7 @@ export class Controller {
 
     if (mode === 'turn') {
       const turn = this.turns.find(one => one.id === this.picked.turn) ?? this.turns[0]
-      if (turn === undefined) return 'No Claude turn has changed files yet. Turns are recorded by the diff-review hooks.'
+      if (turn === undefined) return 'No turn has changed files yet. Turns are recorded by the diff-review hooks.'
 
       return { from: turn.from, to: turn.to, label: `files changed in the turn "${turn.label}"`, branch: '', target: this.picked.turn === null ? '' : turn.label }
     }
@@ -499,7 +501,7 @@ export class Controller {
     await this.shareComments()
   }
 
-  /** Forgets a comment; its token, if already typed into Claude's prompt, then expands to nothing. */
+  /** Forgets a comment; its token, if already typed into the prompt, then expands to nothing. */
   private async deleteComment(id: number): Promise<void> {
     this.comments = this.comments.filter(one => one.id !== id)
     this.changed()
@@ -559,6 +561,19 @@ export class Controller {
     return this.combined.all
   }
 
+  /** The listing's structural additions, read from every file's hunks once they have all loaded. */
+  private shapeOf(listing: Listing): ShapeItem[] | null {
+    const key = rangeKey(listing)
+    if (this.shape?.key === key) return this.shape.items
+
+    const rowsOf = (path: string) => this.hunkRows.get(detailKey(listing, path))
+    const isLoaded = listing.files.every(file => file.isBinary || rowsOf(file.path) !== undefined)
+    if (!isLoaded) return null
+
+    this.shape = { key, items: findShape(listing.files, rowsOf) }
+    return this.shape.items
+  }
+
   /** Each anchored comment with its rows as the all-files view numbers them. */
   private allComments(all: AllFiles): ViewerComment[] {
     const index = new Map(all.places.map((place, i) => [`${place.path}\0${place.row}`, i]))
@@ -589,6 +604,7 @@ export class Controller {
       grouping: isGroupingShown ? grouping : null,
       view: this.view,
       viewed: this.viewedPaths(listing?.files ?? []),
+      shape: listing === null ? null : this.shapeOf(listing),
     }
 
     const groups = base.grouping?.status === 'ready' ? base.grouping.groups : null

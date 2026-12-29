@@ -31,7 +31,7 @@ export function run(argv: string[], options: { cwd: string; input?: string; time
 }
 
 /**
- * The files diff-review shares with the Claude Code hooks, kept per worktree in its git directory:
+ * The files diff-review shares with the hooks, kept per worktree in its git directory:
  * the comments not yet sent, the turns that changed files, the turn in progress, the files marked viewed, and
  * the last review point.
  */
@@ -69,9 +69,9 @@ export async function removeFile(path: string): Promise<void> {
 /** The comments the prompt may reference, with the label of the diff they were made on. */
 export type SharedComments = { label: string; comments: ReviewComment[] }
 
-export type PendingTurn = { from: string; label: string }
+export type PendingTurn = { from: string; label: string; turnId?: string }
 
-/** The worktree as it was when comments were last sent to Claude, and those comments. */
+/** The worktree as it was when comments were last sent to the agent, and those comments. */
 export type ReviewPoint = { from: string; comments: ReviewComment[] }
 
 export type { TurnSnapshot }

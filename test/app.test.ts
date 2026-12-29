@@ -9,6 +9,7 @@ import { readJson, type SharedComments, stateFiles } from '../src/bridge'
 import { Controller } from '../src/controller'
 import { Git } from '../src/git'
 import { promptSubmit, stop, turnStart } from '../src/hooks'
+import { findAgentPane } from '../src/rex'
 import type { Line } from '../src/surface'
 import type { Mode } from '../src/types'
 import { createViewer, type Viewer } from '../src/viewer'
@@ -41,6 +42,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   rmSync(repo, { recursive: true, force: true })
 })
 
@@ -103,7 +105,41 @@ test('an uncommitted edit draws with syntax colours and the changed word marked'
   expect(added?.segs.find(seg => seg.t === '43')?.bg).not.toBe(added?.segs.find(seg => seg.t.includes('answer'))?.bg)
 })
 
-test('clicking a line and typing a comment shares it and types its token into Claude', async () => {
+function stubRex(panes: { id: string; window: string; foreground: Record<string, string> }[]): void {
+  const blocks = [{ id: 'viewer', window: 'here' }, ...panes].map(pane => ({ block_id: pane.id, window_id: pane.window, placement: 'placed' }))
+  const calls = panes.map(pane => `    ${pane.id}) echo '${JSON.stringify({ foreground: pane.foreground })}' ;;`)
+  const bin = join(repo, '.bin')
+  mkdirSync(bin)
+  write('.bin/rex', `#!/bin/sh
+case "$2" in
+  ls) echo '${JSON.stringify({ blocks })}' ;;
+  call) case "$6" in
+${calls.join('\n')}
+    *) exit 1 ;;
+  esac ;;
+esac
+`)
+  chmodSync(join(bin, 'rex'), 0o755)
+  vi.stubEnv('PATH', `${bin}:${process.env.PATH}`)
+}
+
+test('Rex prefers Codex in the viewer tab and skips Codex outside the worktree', async () => {
+  stubRex([
+    { id: 'claude', window: 'other', foreground: { invoked_path: '/bin/claude', cwd: repo } },
+    { id: 'outside', window: 'here', foreground: { invoked_path: '/bin/codex', cwd: `${repo}-other` } },
+    { id: 'codex', window: 'here', foreground: { invoked_path: '/bin/codex', cwd: `${repo}/src` } },
+  ])
+
+  expect(await findAgentPane({ session: 'session', block: 'viewer' }, repo)).toBe('codex')
+})
+
+test('finds a Claude that Rex started directly, which has no invoked path', async () => {
+  stubRex([{ id: 'claude', window: 'here', foreground: { name: '2.1.346', path: '/versions/2.1.346', argv0: 'claude', cwd: repo } }])
+
+  expect(await findAgentPane({ session: 'session', block: 'viewer' }, repo)).toBe('claude')
+})
+
+test('clicking a line and typing a comment shares it and types its token into the prompt', async () => {
   write('a.ts', 'export const answer = 43\nexport const other = 1\n')
   const { viewer, text } = await open('worktree')
 
@@ -115,7 +151,7 @@ test('clicking a line and typing a comment shares it and types its token into Cl
   expect(shared.comments.map(comment => [comment.token, comment.text, comment.code])).toEqual([['[#1 a.ts:L1]', 'why 43?', 'export const answer = 43']])
 })
 
-test('a prompt carrying a token hands Claude the comment and the viewer drops it', async () => {
+test('a prompt carrying a token gives the agent the comment and the viewer drops it', async () => {
   write('a.ts', 'export const answer = 43\nexport const other = 1\n')
   const { viewer, text } = await open('worktree')
   comment(viewer, text(), 'answer = 43', 'why 43?')
@@ -143,7 +179,7 @@ test('a prompt without a token adds no context and keeps the comments', async ()
 })
 
 test('a turn that changed files shows in Turn mode, including files Claude changed through the shell', async () => {
-  await turnStart({ cwd: repo, prompt: 'add a constant' })
+  await turnStart({ cwd: repo, session_id: 's', prompt: 'add a constant' })
   write('b.ts', 'export const added = true\n')
   await stop({ cwd: repo, session_id: 's' })
 
@@ -155,8 +191,45 @@ test('a turn that changed files shows in Turn mode, including files Claude chang
   expect(screen).not.toContain('a.ts')
 })
 
+test('Codex steering keeps the baseline and a late stop cannot end the next turn', async () => {
+  const first = { cwd: repo, session_id: 'codex', turn_id: '1' }
+  const next = { ...first, turn_id: '2' }
+  await turnStart({ ...first, prompt: 'interrupted' })
+  write('old.ts', 'old')
+  await turnStart({ ...next, prompt: 'add a file' })
+  await stop(first)
+  write('new.ts', 'added')
+  await turnStart({ ...next, prompt: 'also add another' })
+  write('another.ts', 'another')
+  await stop(next)
+
+  const { text } = await open('turn')
+  const screen = text().join('\n')
+  expect(screen).toContain('new.ts')
+  expect(screen).toContain('another.ts')
+  expect(screen).not.toContain('old.ts')
+})
+
+test('Pi and Codex keep separate baselines in the same worktree', async () => {
+  const pi = { cwd: repo, session_id: 'pi', turn_id: '1', prompt: 'Pi edit' }
+  const codex = { ...pi, session_id: 'codex', prompt: 'Codex edit' }
+  await turnStart(codex)
+  write('codex.ts', 'first')
+  await turnStart(pi)
+  await stop(codex)
+  write('pi.ts', 'second')
+  await stop(pi)
+
+  const files = await stateFiles(repo)
+  expect(await readJson(files!.turns, [])).toMatchObject([{ label: 'Pi edit' }, { label: 'Codex edit' }])
+  const { text } = await open('turn')
+  const screen = text().join('\n')
+  expect(screen).toContain('pi.ts')
+  expect(screen).not.toContain('codex.ts')
+})
+
 test('a turn that changed nothing is not recorded', async () => {
-  await turnStart({ cwd: repo, prompt: 'just a question' })
+  await turnStart({ cwd: repo, session_id: 's', prompt: 'just a question' })
   await stop({ cwd: repo, session_id: 's' })
 
   const files = await stateFiles(repo)
@@ -167,7 +240,7 @@ test('a turn ending reloads an open worktree view', async () => {
   const { text } = await open('worktree')
   expect(text().join('\n')).not.toContain('c.ts')
 
-  await turnStart({ cwd: repo, prompt: 'add c' })
+  await turnStart({ cwd: repo, session_id: 's', prompt: 'add c' })
   write('c.ts', 'export const c = 3\n')
   await stop({ cwd: repo, session_id: 's' })
 
@@ -431,7 +504,7 @@ test('a turn ending keeps the reader at the file they were reading in the all-fi
   viewer.key({ key: 'J' })
   expect(text()[0]).toContain('2/2  A b.ts')
 
-  await turnStart({ cwd: repo, prompt: 'add c' })
+  await turnStart({ cwd: repo, session_id: 's', prompt: 'add c' })
   write('c.ts', 'export const c = 3\n')
   await stop({ cwd: repo, session_id: 's' })
 
@@ -567,4 +640,21 @@ test('an open comment box can be scrolled away to read the code', async () => {
   viewer.wheel(10, 5, 'vertical')
 
   expect(showsCommentBox(text())).toBe(false)
+})
+
+test('the New list summarizes what the diff adds and picking an entry opens a comment on its line', async () => {
+  write('flags.ts', 'export type Options = {\n  isQuiet: boolean\n}\n\nexport function quiet(options: Options) {\n  return options.isQuiet\n}\n')
+  const { viewer, text } = await open('worktree')
+
+  viewer.key({ key: 'a' })
+  const listed = text().join('\n')
+  expect(listed).toContain('1 file, 1 type, 1 function, 1 bool flag')
+  expect(listed).toContain('flags.ts:2')
+
+  viewer.key({ key: 'isQuiet' })
+  viewer.key({ key: 'return' })
+  viewer.key({ key: 'is this needed?' })
+  viewer.key({ key: 'return' })
+
+  await vi.waitFor(() => expect(typed).toEqual(['[#1 flags.ts:L2] ']))
 })
